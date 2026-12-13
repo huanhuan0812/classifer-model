@@ -16,6 +16,7 @@ PPTX/PPT/DOCX学科分类器训练脚本 (TextCNN) - 优化版
 9. 💾 自动保存无依赖的Tokenizer（用于推理）
 10. 📝 输出JSON格式词表（便于外部工具使用）
 11. 📄 支持DOCX文件解析
+12. 🍎 自动导出Core ML模型（.mlpackage，Apple 端侧推理）
 """
 
 import os
@@ -114,6 +115,27 @@ SUPPORTED_EXTENSIONS = ['.pptx', '.docx', '.DOCX', '.PPTX']
 # 使项目根目录只保留训练代码。可通过环境变量 CLASSIFIER_OUTPUT_DIR 覆盖。
 OUTPUT_DIR = os.environ.get("CLASSIFIER_OUTPUT_DIR", "models")
 
+# ========== 按模型格式分类的子目录 ==========
+# Keras 产物（含完整训练资源）写入 models/keras；
+# ONNX 与 Core ML 目录各保存对应格式模型 + 一份推理所需词表/Tokenizer。
+KERAS_MODEL_DIR = os.path.join(OUTPUT_DIR, "keras")
+ONNX_MODEL_DIR = os.path.join(OUTPUT_DIR, "onnx")
+COREML_MODEL_DIR = os.path.join(OUTPUT_DIR, "coreml")
+
+# 推理所需的词表/Tokenizer资源（会在 onnx、coreml 目录中各存一份）
+INFERENCE_RESOURCE_FILES = [
+    "text_tokenizer_none.pkl",
+    "filename_tokenizer_none.pkl",
+    "categories.pkl",
+    "config_optimized.pkl",
+    "text_vocabulary.json",
+    "text_vocabulary_simple.json",
+    "filename_vocabulary.json",
+    "filename_vocabulary_simple.json",
+    "word_frequency_report.json",
+    "category_mapping.json",
+]
+
 # ========== ONNX导出配置（训练结束后自动导出，无需手动运行转换脚本） ==========
 EXPORT_ONNX = True              # 训练完成后是否自动导出ONNX模型
 ONNX_OPSET = 14                 # ONNX opset 版本
@@ -122,17 +144,47 @@ VERIFY_ONNX = True              # 是否校验ONNX模型（结构校验 + 与Ker
 ONNX_VERIFY_SAMPLES = 8         # 数值一致性校验使用的测试样本数量
 ONNX_VERIFY_TIMEOUT = 300       # ONNX校验子进程超时时间（秒）
 
+# ========== Core ML导出配置（训练结束后自动导出 .mlpackage，供 Apple 端侧使用） ==========
+EXPORT_COREML = True                             # 训练完成后是否自动导出Core ML模型
+COREML_MODEL_NAME = "textcnn_classifier.mlpackage"  # Core ML模型（.mlpackage 目录格式）
+COREML_CONVERT_TO = "mlprogram"                  # 转换格式：mlprogram（ML Program，推荐）
+COREML_MIN_DEPLOYMENT_TARGET = "macOS13"         # 最低部署目标（ct.target 的属性名）
+COREML_BATCH_SIZE = 1                            # 固定批大小（端侧单条推理）
+VERIFY_COREML = True                             # 是否校验Core ML模型（预测类别 + 数值一致性）
+COREML_VERIFY_SAMPLES = 8                        # 数值一致性校验使用的测试样本数量
+COREML_MAX_DIFF = 1e-2                           # 数值一致性阈值（ML Program 默认float16精度）
+COREML_VERIFY_TIMEOUT = 300                      # Core ML校验子进程超时时间（秒）
+
 
 def ensure_output_dir():
-    """确保训练产物输出目录存在"""
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    """确保训练产物输出目录（含各格式子目录）存在"""
+    for directory in (OUTPUT_DIR, KERAS_MODEL_DIR, ONNX_MODEL_DIR, COREML_MODEL_DIR):
+        os.makedirs(directory, exist_ok=True)
     return OUTPUT_DIR
 
 
-def out_path(filename):
-    """获取训练产物的输出路径（统一放在 OUTPUT_DIR 下）"""
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    return os.path.join(OUTPUT_DIR, filename)
+def out_path(filename, model_dir=None):
+    """获取训练产物的输出路径（默认写入 models/keras）"""
+    model_dir = model_dir or KERAS_MODEL_DIR
+    os.makedirs(model_dir, exist_ok=True)
+    return os.path.join(model_dir, filename)
+
+
+def copy_inference_resources(dest_dir, source_dir=None):
+    """将词表/Tokenizer等推理资源复制到指定格式目录（已存在则覆盖）"""
+    import shutil
+    source_dir = source_dir or KERAS_MODEL_DIR
+    os.makedirs(dest_dir, exist_ok=True)
+    copied = []
+    for filename in INFERENCE_RESOURCE_FILES:
+        src = os.path.join(source_dir, filename)
+        if not os.path.exists(src):
+            continue
+        dst = os.path.join(dest_dir, filename)
+        if os.path.abspath(src) != os.path.abspath(dst):
+            shutil.copy2(src, dst)
+        copied.append(filename)
+    return copied
 
 
 # 停用词表
@@ -1392,7 +1444,7 @@ def export_onnx_model(model, output_path=None, max_seq_len=MAX_SEQUENCE_LENGTH,
     print("="*50)
     
     if output_path is None:
-        output_path = out_path(ONNX_MODEL_NAME)
+        output_path = out_path(ONNX_MODEL_NAME, ONNX_MODEL_DIR)
     
     try:
         import tensorflow as tf
@@ -1436,6 +1488,265 @@ def export_onnx_model(model, output_path=None, max_seq_len=MAX_SEQUENCE_LENGTH,
     except Exception as e:
         print(f"⚠️  ONNX校验跳过: {e}")
     
+    return output_path
+
+
+# Core ML校验子进程代码（只依赖 coremltools / numpy，不加载TensorFlow，
+# 避免与训练进程中的 TensorFlow 相互干扰；输出为 ASCII 键值行，便于父进程解析）
+_COREML_VERIFY_CODE = r'''
+import sys
+import numpy as np
+import coremltools as ct
+
+model_path, data_path, batch_size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+data = np.load(data_path)
+text = data["text"]
+filename = data["filename"]
+keras_probs = data["keras_probs"]
+
+mlmodel = ct.models.MLModel(model_path)
+spec = mlmodel.get_spec()
+
+for inp in spec.description.input:
+    dims = ",".join(str(d) for d in inp.type.multiArrayType.shape)
+    print("INPUT=%s;%s" % (inp.name, dims))
+for out in spec.description.output:
+    dims = ",".join(str(d) for d in out.type.multiArrayType.shape)
+    print("OUTPUT=%s;%s" % (out.name, dims))
+
+output_names = [o.name for o in spec.description.output]
+
+# Core ML 模型为固定批大小，逐批推理后拼接
+probs = []
+for start in range(0, len(text), batch_size):
+    chunk_text = text[start:start + batch_size]
+    chunk_name = filename[start:start + batch_size]
+    if len(chunk_text) < batch_size:
+        pad = batch_size - len(chunk_text)
+        chunk_text = np.concatenate([chunk_text, np.repeat(chunk_text[-1:], pad, axis=0)], axis=0)
+        chunk_name = np.concatenate([chunk_name, np.repeat(chunk_name[-1:], pad, axis=0)], axis=0)
+    pred = mlmodel.predict({"text_input": chunk_text, "filename_input": chunk_name})
+    probs.append(pred[output_names[0]][:len(text) - start])
+
+coreml_probs = np.concatenate(probs, axis=0)
+
+print("SAMPLES=%d" % len(text))
+print("MAX_DIFF=%.9e" % float(np.max(np.abs(keras_probs - coreml_probs))))
+print("SAME_LABELS=%d" % int(np.array_equal(np.argmax(keras_probs, axis=1),
+                                           np.argmax(coreml_probs, axis=1))))
+'''
+
+
+def verify_coreml_in_subprocess(model_path, text_samples, filename_samples, keras_probs):
+    """
+    在独立子进程中校验Core ML模型：读取模型结构 + 与Keras输出的数值一致性
+
+    Args:
+        model_path: .mlpackage 路径
+        text_samples: 文本序列样本（numpy数组）
+        filename_samples: 文件名序列样本（numpy数组）
+        keras_probs: 上述样本在Keras模型上的输出
+
+    Returns:
+        bool: 是否校验通过（依赖缺失或子进程异常时返回False）
+    """
+    import subprocess
+    import tempfile
+
+    work_dir = tempfile.mkdtemp(prefix="coreml_verify_")
+    data_path = os.path.join(work_dir, "coreml_verify_data.npz")
+    np.savez(
+        data_path,
+        text=np.asarray(text_samples, dtype=np.int32),
+        filename=np.asarray(filename_samples, dtype=np.int32),
+        keras_probs=np.asarray(keras_probs, dtype=np.float32)
+    )
+
+    env = os.environ.copy()
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("PYTHONUTF8", "1")
+
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _COREML_VERIFY_CODE, model_path, data_path,
+             str(COREML_BATCH_SIZE)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=COREML_VERIFY_TIMEOUT
+        )
+    except subprocess.TimeoutExpired:
+        print(f"⚠️  Core ML校验子进程超时（{COREML_VERIFY_TIMEOUT}秒），跳过校验")
+        return False
+    except Exception as e:
+        print(f"⚠️  Core ML校验子进程启动失败: {e}")
+        return False
+    finally:
+        try:
+            os.remove(data_path)
+            os.rmdir(work_dir)
+        except Exception:
+            pass
+
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        if "ModuleNotFoundError" in stderr:
+            print("⚠️  未安装 coremltools，跳过Core ML校验")
+            print("   如需校验请安装: pip install coremltools")
+        else:
+            print(f"⚠️  Core ML校验子进程异常退出（code={proc.returncode}）")
+            if stderr:
+                print(f"    {stderr.splitlines()[-1]}")
+        return False
+
+    # ========== 解析子进程输出 ==========
+    graph_inputs, graph_outputs = [], []
+    samples = 0
+    max_diff = None
+    same_labels = False
+
+    for line in (proc.stdout or "").splitlines():
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if key in ("INPUT", "OUTPUT"):
+            name, _, dims = value.partition(";")
+            (graph_inputs if key == "INPUT" else graph_outputs).append((name, dims))
+        elif key == "SAMPLES":
+            samples = int(value)
+        elif key == "MAX_DIFF":
+            max_diff = float(value)
+        elif key == "SAME_LABELS":
+            same_labels = (value == "1")
+
+    if graph_inputs:
+        print("  模型输入:")
+        for name, dims in graph_inputs:
+            print(f"    - {name}: [{dims}]")
+    if graph_outputs:
+        print("  模型输出:")
+        for name, dims in graph_outputs:
+            print(f"    - {name}: [{dims}]")
+
+    if max_diff is None:
+        print("⚠️  未获取到数值一致性校验结果")
+        return False
+
+    print(f"\n  数值一致性校验（{samples}个测试样本）:")
+    print(f"    - Keras与Core ML输出最大差异: {max_diff:.3e} (阈值 {COREML_MAX_DIFF:.1e})")
+    print(f"    - 预测类别一致: {'✅ 是' if same_labels else '❌ 否'}")
+    if max_diff < COREML_MAX_DIFF and same_labels:
+        print("✅ 数值一致性校验通过")
+        return True
+
+    print("⚠️  Keras与Core ML输出存在差异，请检查Core ML模型")
+    return False
+
+
+def export_coreml_model(model, output_path=None, max_seq_len=MAX_SEQUENCE_LENGTH,
+                        max_filename_len=MAX_FILENAME_LENGTH,
+                        verify_samples=None, verify=VERIFY_COREML):
+    """
+    将训练得到的Keras模型导出为Core ML格式（.mlpackage 目录，供 Apple 端侧使用）
+
+    Args:
+        model: 训练完成的Keras模型
+        output_path: Core ML输出路径，默认 OUTPUT_DIR/textcnn_classifier.mlpackage
+        max_seq_len: 文本序列长度
+        max_filename_len: 文件名序列长度
+        verify_samples: (text_sequences, filename_sequences) 用于数值一致性校验
+        verify: 是否进行校验
+
+    Returns:
+        str: .mlpackage 路径；导出失败时返回None
+    """
+    print("\n" + "="*50)
+    print("步骤9: 导出Core ML模型（.mlpackage，供 Apple 端侧使用）")
+    print("="*50)
+
+    if output_path is None:
+        output_path = out_path(COREML_MODEL_NAME, COREML_MODEL_DIR)
+
+    try:
+        import coremltools as ct
+    except ImportError as e:
+        print(f"⚠️  跳过Core ML导出: 缺少依赖 ({e})")
+        print("   如需自动导出请安装: pip install coremltools")
+        return None
+
+    batch_size = COREML_BATCH_SIZE
+    text_input = ct.TensorType(name='text_input', shape=(batch_size, max_seq_len), dtype=np.int32)
+    filename_input = ct.TensorType(name='filename_input', shape=(batch_size, max_filename_len), dtype=np.int32)
+    deployment_target = getattr(ct.target, COREML_MIN_DEPLOYMENT_TARGET, ct.target.macOS13)
+
+    print(f"  输入签名: text_input=({batch_size}, {max_seq_len}), "
+          f"filename_input=({batch_size}, {max_filename_len})")
+    print(f"  转换格式: {COREML_CONVERT_TO}, 最低部署目标: {COREML_MIN_DEPLOYMENT_TARGET}")
+    print("  正在转换 Keras → Core ML ...")
+
+    try:
+        mlmodel = ct.convert(
+            model,
+            inputs=[text_input, filename_input],
+            convert_to=COREML_CONVERT_TO,
+            minimum_deployment_target=deployment_target
+        )
+    except Exception as e:
+        print(f"❌ Core ML导出失败: {e}")
+        return None
+
+    # 把转换后自动生成的输出名（如 Identity）改为语义明确的 probabilities
+    spec = mlmodel.get_spec()
+    output_names = [o.name for o in spec.description.output]
+    if output_names and 'probabilities' not in output_names:
+        try:
+            ct.utils.rename_feature(spec, output_names[0], 'probabilities')
+            mlmodel = ct.models.MLModel(spec, weights_dir=mlmodel.weights_dir)
+            output_names = ['probabilities']
+        except Exception as e:
+            print(f"⚠️  输出重命名失败（保留原名称 {output_names[0]}）: {e}")
+
+    # 写入元数据，便于端侧读取类别顺序与输入长度
+    try:
+        mlmodel.short_description = '文件学科分类器（TextCNN，文本 + 文件名双输入）'
+        mlmodel.author = 'classifer-moodel'
+        mlmodel.user_defined_metadata['categories'] = ','.join(CATEGORIES)
+        mlmodel.user_defined_metadata['max_sequence_length'] = str(max_seq_len)
+        mlmodel.user_defined_metadata['max_filename_length'] = str(max_filename_len)
+        mlmodel.input_description['text_input'] = '文本序列（jieba分词后的词索引，padding）'
+        mlmodel.input_description['filename_input'] = '文件名序列（文件名分词后的词索引，padding）'
+        if output_names:
+            mlmodel.output_description[output_names[0]] = '各学科类别的softmax概率（顺序见 metadata.categories）'
+    except Exception as e:
+        print(f"⚠️  Core ML元数据写入失败: {e}")
+
+    # 保存为 .mlpackage 目录（coremltools 按扩展名自动选择目录格式）
+    import shutil
+    if os.path.isdir(output_path):
+        shutil.rmtree(output_path)
+    elif os.path.exists(output_path):
+        os.remove(output_path)
+
+    try:
+        mlmodel.save(output_path)
+    except Exception as e:
+        print(f"❌ Core ML模型保存失败: {e}")
+        return None
+
+    print(f"✅ Core ML模型已保存: {output_path}")
+
+    if not verify or verify_samples is None:
+        return output_path
+
+    # ========== 数值一致性校验（子进程执行，避免与TF冲突） ==========
+    try:
+        text_samples, filename_samples = verify_samples
+        print("\n  正在校验Core ML模型 ...")
+        keras_probs = model.predict([text_samples, filename_samples], verbose=0)
+        verify_coreml_in_subprocess(output_path, text_samples, filename_samples, keras_probs)
+    except Exception as e:
+        print(f"⚠️  Core ML校验跳过: {e}")
+
     return output_path
 
 
@@ -1787,7 +2098,9 @@ def main():
     print(f"词表截断: 限制在 {MAX_NB_WORDS} 词")
     print(f"DOCX支持: {'✅ 已启用' if DOCX_SUPPORT else '❌ 未安装'}")
     print(f"ONNX导出: {'✅ 训练结束后自动导出' if EXPORT_ONNX else ' 已禁用'} (opset {ONNX_OPSET})")
-    print(f"产物输出目录: {os.path.abspath(OUTPUT_DIR)}")
+    print(f"Core ML导出: {'✅ 训练结束后自动导出' if EXPORT_COREML else ' 已禁用'} "
+          f"({COREML_CONVERT_TO}, .mlpackage)")
+    print(f"产物输出目录: {os.path.abspath(OUTPUT_DIR)} (keras/ onnx/ coreml/)")
     
     if SKIP_CATEGORIES:
         print(f"🎯 仅缓存模式科目: {', '.join(SKIP_CATEGORIES)}")
@@ -1988,6 +2301,10 @@ def main():
     
     save_tokenizers_without_keras(text_tokenizer, filename_tokenizer, CATEGORIES, config)
     save_json_vocabularies(text_tokenizer, filename_tokenizer)
+
+    # 按格式分目录存放：把词表/Tokenizer 同步到 ONNX 与 Core ML 目录
+    copy_inference_resources(ONNX_MODEL_DIR)
+    copy_inference_resources(COREML_MODEL_DIR)
     
     # 9. 导出ONNX模型（同一次训练流程直接产出Keras与ONNX两种模型，无需手动转换）
     onnx_model_file = None
@@ -2000,27 +2317,42 @@ def main():
                             X_test_filename_pad[:ONNX_VERIFY_SAMPLES])
         )
     
+    # 10. 导出Core ML模型（.mlpackage，Apple 端侧）
+    coreml_model_file = None
+    if EXPORT_COREML:
+        coreml_model_file = export_coreml_model(
+            model,
+            max_seq_len=MAX_SEQUENCE_LENGTH,
+            max_filename_len=MAX_FILENAME_LENGTH,
+            verify_samples=(X_test_text_pad[:COREML_VERIFY_SAMPLES],
+                            X_test_filename_pad[:COREML_VERIFY_SAMPLES])
+        )
+    
     print("\n" + "="*50)
     print(f"训练完成！产物输出目录: {os.path.abspath(OUTPUT_DIR)}")
     print("-"*50)
-    print(" 模型文件:")
+    print(f"📁 Keras ({os.path.relpath(KERAS_MODEL_DIR, OUTPUT_DIR)}/):")
     print("  - textcnn_optimized_classifier.keras (完整Keras模型)")
     print("  - best_model_optimized.keras (验证集最佳模型)")
+    print("  - text_tokenizer.pkl / filename_tokenizer.pkl (完整版Tokenizer)")
+    print("  - 词表/配置: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
+    print("              categories.pkl, config_optimized.pkl")
+    print("  - JSON词表: text_vocabulary*.json, filename_vocabulary*.json,")
+    print("              word_frequency_report.json, category_mapping.json")
+    print(f"\n📁 ONNX ({os.path.relpath(ONNX_MODEL_DIR, OUTPUT_DIR)}/):")
     if onnx_model_file:
         print(f"  - {os.path.basename(onnx_model_file)} (ONNX模型，run/ 下的推理脚本直接使用)")
     else:
         print("  - textcnn_classifier.onnx (ONNX模型: 本次未导出)")
-    print("\n📦 推理资源:")
-    print("  - text_tokenizer_none.pkl / filename_tokenizer_none.pkl (无依赖版，截断)")
-    print("  - categories.pkl / config_optimized.pkl")
-    print("  - text_tokenizer.pkl / filename_tokenizer.pkl (完整版)")
-    print("\n📝 JSON词表文件:")
-    print("  - text_vocabulary.json (完整文本词表)")
-    print("  - text_vocabulary_simple.json (简洁文本词表)")
-    print("  - filename_vocabulary.json (完整文件名词表)")
-    print("  - filename_vocabulary_simple.json (简洁文件名词表)")
-    print("  - word_frequency_report.json (词频统计报告)")
-    print("  - category_mapping.json (类别映射)")
+    print("  - 词表/Tokenizer: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
+    print("                   categories.pkl, config_optimized.pkl, JSON词表")
+    print(f"\n📁 Core ML ({os.path.relpath(COREML_MODEL_DIR, OUTPUT_DIR)}/):")
+    if coreml_model_file:
+        print(f"  - {os.path.basename(coreml_model_file)} (Core ML模型，Apple 端侧使用)")
+    else:
+        print("  - textcnn_classifier.mlpackage (Core ML模型: 本次未导出)")
+    print("  - 词表/Tokenizer: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
+    print("                   categories.pkl, config_optimized.pkl, JSON词表")
     print(f"\n缓存目录: {CACHE_DIR}/")
     print(f"  - file_cache_{CACHE_VERSION}.json")
     print(f"  - cache_metadata_{CACHE_VERSION}.json")

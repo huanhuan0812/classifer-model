@@ -58,10 +58,10 @@ from pptx import Presentation
 
 # ---------- 路径配置 ----------
 # 脚本位于 run/，Keras 模型产物位于项目根目录：
-#   models/tensorflow - Keras 模型 + 训练产物
+#   models/keras - Keras 模型 + 训练产物
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
-TF_MODEL_DIR = PROJECT_ROOT / "models" / "tensorflow"
+TF_MODEL_DIR = PROJECT_ROOT / "models" / "keras"
 ONNX_MODEL_DIR = PROJECT_ROOT / "models" / "onnx"
 
 # ---------- 配置 ----------

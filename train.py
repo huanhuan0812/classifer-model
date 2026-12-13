@@ -3,7 +3,7 @@
 """
 PPTX/PPT/DOCX学科分类器训练脚本 (TextCNN) - 优化版
 支持8类别：语文、数学、英语、物理、化学、生物、班会
-支持文件格式：.pptx, .ppt, .docx
+支持文件格式：.pptx, .docx
 核心特性：
 1. 文本权重70%，文件名权重30%（增强文本重要性）
 2. 文件名数据增强（模拟不同命名习惯）
@@ -56,8 +56,8 @@ except ImportError:
     print("警告: python-docx未安装，docx文件支持将受限。请运行: pip install python-docx")
 
 # ========== 优化后的配置参数 ==========
-DATA_ROOT = "../训练数据/data"
-CACHE_DIR = "../训练数据/cache"
+DATA_ROOT = '/Users/shibazi/code/cache/data'
+CACHE_DIR = "../data/cache"
 CATEGORIES = ["语文", "数学", "英语", "物理", "化学", "生物", "班会"]
 
 # 🎯 指定只使用缓存的科目（跳过解析，仅从已有缓存读取）
@@ -104,7 +104,7 @@ REMOVE_PERSON_NAMES = True    # 是否去除人名
 KEEP_SINGLE_CHAR_NAMES = False # 是否保留单字人名（通常单字可能是误判）
 
 # 支持的文档格式
-SUPPORTED_EXTENSIONS = ['.pptx', '.ppt', '.docx', '.DOCX', '.PPTX', '.PPT']
+SUPPORTED_EXTENSIONS = ['.pptx', '.docx', '.DOCX', '.PPTX']
 
 # ========== 训练产物输出配置 ==========
 # 所有训练产物（Keras模型、ONNX模型、Tokenizer、配置、词表等）统一输出到该目录，

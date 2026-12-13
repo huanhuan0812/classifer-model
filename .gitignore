@@ -30,6 +30,9 @@ dist/
 
 models-1/
 
+texts/
+data/
+.commandcode/
 
 input/
 output/

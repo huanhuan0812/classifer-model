@@ -82,10 +82,10 @@ ENABLE_FILENAME_AUGMENTATION = True
 FILENAME_AUGMENTATION_COUNT = 3  # 减少变体数量
 
 # 训练配置
-BATCH_SIZE = 12               # 更精细的梯度更新
+BATCH_SIZE = 10              # 更精细的梯度更新
 EPOCHS = 40                   # 更多训练轮次
-VALIDATION_SPLIT = 0.15
-TEST_SPLIT = 0.15
+VALIDATION_SPLIT = 0.10
+TEST_SPLIT = 0.10
 
 # 交叉验证配置
 ENABLE_CROSS_VALIDATION = False
@@ -107,7 +107,7 @@ REMOVE_PERSON_NAMES = True    # 是否去除人名
 KEEP_SINGLE_CHAR_NAMES = False # 是否保留单字人名（通常单字可能是误判）
 
 # 支持的文档格式
-SUPPORTED_EXTENSIONS = ['.pptx', '.ppt', '.docx', '.DOCX', '.PPTX', '.PPT']
+SUPPORTED_EXTENSIONS = ['.pptx', '.docx', '.DOCX', '.PPTX']
 
 # ========== 训练产物输出配置 ==========
 # 所有训练产物（Keras模型、ONNX模型、Tokenizer、配置、词表等）统一输出到该目录，

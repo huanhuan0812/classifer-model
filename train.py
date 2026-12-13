@@ -121,19 +121,13 @@ OUTPUT_DIR = os.environ.get("CLASSIFIER_OUTPUT_DIR", "models")
 KERAS_MODEL_DIR = os.path.join(OUTPUT_DIR, "keras")
 ONNX_MODEL_DIR = os.path.join(OUTPUT_DIR, "onnx")
 COREML_MODEL_DIR = os.path.join(OUTPUT_DIR, "coreml")
+VOCAB_DIR = os.path.join(OUTPUT_DIR, "vocab")
+TRAIN_LOG_FILE = os.path.join(OUTPUT_DIR, "train.log")
 
-# 推理所需的词表/Tokenizer资源（会在 onnx、coreml 目录中各存一份）
+# 推理所需的配置（_none 词表直接写入 onnx/coreml 目录，不进入 models/keras）
 INFERENCE_RESOURCE_FILES = [
-    "text_tokenizer_none.pkl",
-    "filename_tokenizer_none.pkl",
     "categories.pkl",
     "config_optimized.pkl",
-    "text_vocabulary.json",
-    "text_vocabulary_simple.json",
-    "filename_vocabulary.json",
-    "filename_vocabulary_simple.json",
-    "word_frequency_report.json",
-    "category_mapping.json",
 ]
 
 # ========== ONNX导出配置（训练结束后自动导出，无需手动运行转换脚本） ==========
@@ -158,7 +152,7 @@ COREML_VERIFY_TIMEOUT = 300                      # Core ML校验子进程超时�
 
 def ensure_output_dir():
     """确保训练产物输出目录（含各格式子目录）存在"""
-    for directory in (OUTPUT_DIR, KERAS_MODEL_DIR, ONNX_MODEL_DIR, COREML_MODEL_DIR):
+    for directory in (OUTPUT_DIR, KERAS_MODEL_DIR, ONNX_MODEL_DIR, COREML_MODEL_DIR, VOCAB_DIR):
         os.makedirs(directory, exist_ok=True)
     return OUTPUT_DIR
 
@@ -1822,20 +1816,19 @@ def save_tokenizers_without_keras(text_tokenizer, filename_tokenizer, categories
         'original_vocab_size': full_filename_vocab_size
     }
     
-    # 保存文件（统一输出到 OUTPUT_DIR）
-    text_tokenizer_file = out_path('text_tokenizer_none.pkl')
-    filename_tokenizer_file = out_path('filename_tokenizer_none.pkl')
+    # 无TensorFlow依赖的Tokenizer只写入各推理格式目录，不放入 models/keras
+    for model_dir in (ONNX_MODEL_DIR, COREML_MODEL_DIR):
+        text_tokenizer_file = out_path('text_tokenizer_none.pkl', model_dir)
+        filename_tokenizer_file = out_path('filename_tokenizer_none.pkl', model_dir)
+        with open(text_tokenizer_file, 'wb') as f:
+            pickle.dump(text_tokenizer_data, f)
+        with open(filename_tokenizer_file, 'wb') as f:
+            pickle.dump(filename_tokenizer_data, f)
+        print(f"\n✅ 已保存: {text_tokenizer_file}")
+        print(f"✅ 已保存: {filename_tokenizer_file}")
+    
+    # 保存类别和配置（Keras目录，随后复制到各推理格式目录）
     categories_file = out_path('categories.pkl')
-    
-    with open(text_tokenizer_file, 'wb') as f:
-        pickle.dump(text_tokenizer_data, f)
-    print(f"\n✅ 已保存: {text_tokenizer_file}")
-    
-    with open(filename_tokenizer_file, 'wb') as f:
-        pickle.dump(filename_tokenizer_data, f)
-    print(f"✅ 已保存: {filename_tokenizer_file}")
-    
-    # 保存类别和配置
     with open(categories_file, 'wb') as f:
         pickle.dump(categories, f)
     
@@ -1910,7 +1903,7 @@ def save_json_vocabularies(text_tokenizer, filename_tokenizer):
     
     text_vocab_json["vocabulary"].sort(key=lambda x: x["index"])
     
-    text_vocab_file = out_path('text_vocabulary.json')
+    text_vocab_file = out_path('text_vocabulary.json', VOCAB_DIR)
     with open(text_vocab_file, 'w', encoding='utf-8') as f:
         json.dump(text_vocab_json, f, ensure_ascii=False, indent=2)
     print(f"✅ 已保存: {text_vocab_file}")
@@ -1929,7 +1922,7 @@ def save_json_vocabularies(text_tokenizer, filename_tokenizer):
         "frequency_map": truncated_word_counts
     }
     
-    simple_text_vocab_file = out_path('text_vocabulary_simple.json')
+    simple_text_vocab_file = out_path('text_vocabulary_simple.json', VOCAB_DIR)
     with open(simple_text_vocab_file, 'w', encoding='utf-8') as f:
         json.dump(simple_text_vocab, f, ensure_ascii=False, indent=2)
     print(f"✅ 已保存: {simple_text_vocab_file}")
@@ -1970,7 +1963,7 @@ def save_json_vocabularies(text_tokenizer, filename_tokenizer):
     
     filename_vocab_json["vocabulary"].sort(key=lambda x: x["index"])
     
-    filename_vocab_file = out_path('filename_vocabulary.json')
+    filename_vocab_file = out_path('filename_vocabulary.json', VOCAB_DIR)
     with open(filename_vocab_file, 'w', encoding='utf-8') as f:
         json.dump(filename_vocab_json, f, ensure_ascii=False, indent=2)
     print(f"\n✅ 已保存: {filename_vocab_file}")
@@ -1989,7 +1982,7 @@ def save_json_vocabularies(text_tokenizer, filename_tokenizer):
         "frequency_map": truncated_filename_word_counts
     }
     
-    simple_filename_vocab_file = out_path('filename_vocabulary_simple.json')
+    simple_filename_vocab_file = out_path('filename_vocabulary_simple.json', VOCAB_DIR)
     with open(simple_filename_vocab_file, 'w', encoding='utf-8') as f:
         json.dump(simple_filename_vocab, f, ensure_ascii=False, indent=2)
     print(f"✅ 已保存: {simple_filename_vocab_file}")
@@ -2043,7 +2036,7 @@ def save_json_vocabularies(text_tokenizer, filename_tokenizer):
         }
     }
     
-    freq_report_file = out_path('word_frequency_report.json')
+    freq_report_file = out_path('word_frequency_report.json', VOCAB_DIR)
     with open(freq_report_file, 'w', encoding='utf-8') as f:
         json.dump(word_frequency_report, f, ensure_ascii=False, indent=2)
     print(f"\n✅ 已保存: {freq_report_file}")
@@ -2060,7 +2053,7 @@ def save_json_vocabularies(text_tokenizer, filename_tokenizer):
         "category_to_index": {cat: i for i, cat in enumerate(CATEGORIES)}
     }
     
-    category_mapping_file = out_path('category_mapping.json')
+    category_mapping_file = out_path('category_mapping.json', VOCAB_DIR)
     with open(category_mapping_file, 'w', encoding='utf-8') as f:
         json.dump(category_mapping, f, ensure_ascii=False, indent=2)
     print(f"✅ 已保存: {category_mapping_file}")
@@ -2331,28 +2324,33 @@ def main():
     print("\n" + "="*50)
     print(f"训练完成！产物输出目录: {os.path.abspath(OUTPUT_DIR)}")
     print("-"*50)
+    print("📁 Root (models/):")
+    print("  - training_history.png (训练曲线)")
+    print("  - train.log (训练日志)")
     print(f"📁 Keras ({os.path.relpath(KERAS_MODEL_DIR, OUTPUT_DIR)}/):")
     print("  - textcnn_optimized_classifier.keras (完整Keras模型)")
     print("  - best_model_optimized.keras (验证集最佳模型)")
     print("  - text_tokenizer.pkl / filename_tokenizer.pkl (完整版Tokenizer)")
-    print("  - 词表/配置: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
-    print("              categories.pkl, config_optimized.pkl")
-    print("  - JSON词表: text_vocabulary*.json, filename_vocabulary*.json,")
-    print("              word_frequency_report.json, category_mapping.json")
+    print("  - 配置: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
+    print("          categories.pkl, config_optimized.pkl")
     print(f"\n📁 ONNX ({os.path.relpath(ONNX_MODEL_DIR, OUTPUT_DIR)}/):")
     if onnx_model_file:
         print(f"  - {os.path.basename(onnx_model_file)} (ONNX模型，run/ 下的推理脚本直接使用)")
     else:
         print("  - textcnn_classifier.onnx (ONNX模型: 本次未导出)")
-    print("  - 词表/Tokenizer: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
-    print("                   categories.pkl, config_optimized.pkl, JSON词表")
+    print("  - 配置: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
+    print("          categories.pkl, config_optimized.pkl")
     print(f"\n📁 Core ML ({os.path.relpath(COREML_MODEL_DIR, OUTPUT_DIR)}/):")
     if coreml_model_file:
         print(f"  - {os.path.basename(coreml_model_file)} (Core ML模型，Apple 端侧使用)")
     else:
         print("  - textcnn_classifier.mlpackage (Core ML模型: 本次未导出)")
-    print("  - 词表/Tokenizer: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
-    print("                   categories.pkl, config_optimized.pkl, JSON词表")
+    print("  - 配置: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
+    print("          categories.pkl, config_optimized.pkl")
+    print(f"\n📁 Vocab ({os.path.relpath(VOCAB_DIR, OUTPUT_DIR)}/):")
+    print("  - text_vocabulary.json / text_vocabulary_simple.json")
+    print("  - filename_vocabulary.json / filename_vocabulary_simple.json")
+    print("  - word_frequency_report.json / category_mapping.json")
     print(f"\n缓存目录: {CACHE_DIR}/")
     print(f"  - file_cache_{CACHE_VERSION}.json")
     print(f"  - cache_metadata_{CACHE_VERSION}.json")
@@ -2384,7 +2382,7 @@ def main():
         axes[1].legend()
         
         plt.tight_layout()
-        history_png = out_path('training_history.png')
+        history_png = out_path('training_history.png', OUTPUT_DIR)
         plt.savefig(history_png)
         print(f"训练曲线已保存: {history_png}")
         plt.close()
@@ -2392,7 +2390,59 @@ def main():
         pass
 
 
+class _Tee:
+    """把标准输出/错误同时写到终端和日志文件"""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for stream in self.streams:
+            try:
+                stream.write(data)
+                stream.flush()
+            except Exception:
+                pass
+        return len(data)
+
+    def flush(self):
+        for stream in self.streams:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return any(getattr(stream, "isatty", lambda: False)() for stream in self.streams)
+
+    def fileno(self):
+        return self.streams[0].fileno()
+
+    def __getattr__(self, name):
+        return getattr(self.streams[0], name)
+
+
 if __name__ == "__main__":
     random.seed(42)
     np.random.seed(42)
-    main()
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    original_stdout, original_stderr = sys.stdout, sys.stderr
+    with open(TRAIN_LOG_FILE, "w", encoding="utf-8") as log_file:
+        sys.stdout = _Tee(original_stdout, log_file)
+        sys.stderr = _Tee(original_stderr, log_file)
+        try:
+            print(f"训练日志: {os.path.abspath(TRAIN_LOG_FILE)}")
+            print(f"开始时间: {datetime.now().isoformat()}")
+            main()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
+        finally:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            finally:
+                sys.stdout = original_stdout
+                sys.stderr = original_stderr

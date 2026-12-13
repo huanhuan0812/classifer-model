@@ -3,12 +3,12 @@
 """
 PPTX/PPT/DOCX学科分类器训练脚本 (TextCNN) - 优化版
 支持8类别：语文、数学、英语、物理、化学、生物、班会
-支持文件格式：.pptx, .docx
+支持文件格式：.pptx, .ppt, .docx
 核心特性：
 1. 文本权重70%，文件名权重30%（增强文本重要性）
 2. 文件名数据增强（模拟不同命名习惯）
 3. 多尺度卷积提取文本特征（增加kernel_size=2）
-4. 🔥 文件解析缓存（避免重复解析，大幅加速）
+4. 🔥 文件解析缓存（解析后立即落盘，避免重复解析，大幅加速）
 5. 类别权重处理（解决小样本类别不平衡）
 6. 🎯 支持指定科目只使用缓存（跳过解析，仅从缓存读取）
 7. 👤 人名去除（在缓存阶段使用jieba识别并过滤人名）
@@ -56,8 +56,8 @@ except ImportError:
     print("警告: python-docx未安装，docx文件支持将受限。请运行: pip install python-docx")
 
 # ========== 优化后的配置参数 ==========
-DATA_ROOT = '/Users/shibazi/code/cache/data'
-CACHE_DIR = "../data/cache"
+DATA_ROOT = "../cache/data"
+CACHE_DIR = "./data/cache"
 CATEGORIES = ["语文", "数学", "英语", "物理", "化学", "生物", "班会"]
 
 # 🎯 指定只使用缓存的科目（跳过解析，仅从已有缓存读取）
@@ -95,6 +95,9 @@ CV_FOLDS = 5
 ENABLE_CACHE = True
 CACHE_VERSION = "v5"          # 更新缓存版本（添加了DOCX支持）
 FORCE_REFRESH_CACHE = False
+# 每解析多少个新文件就把缓存增量写盘一次（0 = 只在加载结束时保存一次）。
+# 作用：解析过程被中断（Ctrl+C / 崩溃）时，已解析的文件不会全部丢失。
+CACHE_AUTOSAVE_INTERVAL = 100
 
 # 类别权重配置
 USE_CLASS_WEIGHTS = True      # 启用类别权重（处理小样本）
@@ -104,7 +107,7 @@ REMOVE_PERSON_NAMES = True    # 是否去除人名
 KEEP_SINGLE_CHAR_NAMES = False # 是否保留单字人名（通常单字可能是误判）
 
 # 支持的文档格式
-SUPPORTED_EXTENSIONS = ['.pptx', '.docx', '.DOCX', '.PPTX']
+SUPPORTED_EXTENSIONS = ['.pptx', '.ppt', '.docx', '.DOCX', '.PPTX', '.PPT']
 
 # ========== 训练产物输出配置 ==========
 # 所有训练产物（Keras模型、ONNX模型、Tokenizer、配置、词表等）统一输出到该目录，
@@ -496,6 +499,25 @@ def extract_text_from_pptx(pptx_path, extract_embedded=True):
 
 
 # ---------- 缓存管理类 ----------
+def _atomic_write_json(path, data):
+    """原子写入JSON文件（先写临时文件再替换，避免写一半中断导致缓存损坏）"""
+    path = Path(path)
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        # 写入失败时清理临时文件，保留原有缓存文件
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        raise
+
+
 class FileCache:
     """文件解析缓存管理器（支持PPTX、DOCX）"""
     
@@ -504,6 +526,7 @@ class FileCache:
         self.version = version
         self.text_cache_file = self.cache_dir / f"file_cache_{version}.json"
         self.metadata_file = self.cache_dir / f"cache_metadata_{version}.json"
+        self.stats_file = self.cache_dir / f"name_removal_stats_{version}.json"
         
         # 创建缓存目录
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -513,9 +536,13 @@ class FileCache:
         self.metadata = self._load_metadata()
         self._last_was_cache_hit = False
         
+        # 待保存的新增条数（用于增量保存，避免每次全量重写）
+        self._pending_changes = 0
+        
         # 统计人名去除情况
         self.names_removed_count = 0
         self.name_removal_stats = {}
+        self._load_name_removal_stats()
     
     def _get_file_hash(self, filepath):
         """计算文件的哈希值（用于检测文件是否变化）"""
@@ -556,43 +583,72 @@ class FileCache:
                 return {}
         return {}
     
-    def _save_cache(self):
-        """保存缓存到磁盘"""
-        if not ENABLE_CACHE:
+    def _load_name_removal_stats(self):
+        """加载人名去除统计（与文本缓存同版本时才有意义）"""
+        if not ENABLE_CACHE or FORCE_REFRESH_CACHE or not REMOVE_PERSON_NAMES:
+            return
+        
+        if not self.stats_file.exists():
             return
         
         try:
-            with open(self.text_cache_file, 'w', encoding='utf-8') as f:
-                json.dump(self.text_cache, f, ensure_ascii=False, indent=2)
-            with open(self.metadata_file, 'w', encoding='utf-8') as f:
-                json.dump(self.metadata, f, ensure_ascii=False, indent=2)
-            print(f"  缓存已保存: {len(self.text_cache)} 个文件")
+            with open(self.stats_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if not data.get('removal_enabled', False):
+                return
+            self.names_removed_count = int(data.get('names_removed_count', 0) or 0)
+            stats = data.get('name_removal_stats', {})
+            if isinstance(stats, dict):
+                self.name_removal_stats = stats
+        except Exception:
+            # 统计文件损坏不影响主流程，重新统计即可
+            self.names_removed_count = 0
+            self.name_removal_stats = {}
+    
+    def _save_cache(self, quiet=False):
+        """保存缓存到磁盘（返回是否保存成功）"""
+        if not ENABLE_CACHE:
+            return False
+        
+        try:
+            _atomic_write_json(self.text_cache_file, self.text_cache)
+            _atomic_write_json(self.metadata_file, self.metadata)
             
             # 保存人名去除统计
-            stats_file = self.cache_dir / f"name_removal_stats_{self.version}.json"
-            with open(stats_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'names_removed_count': self.names_removed_count,
-                    'name_removal_stats': self.name_removal_stats,
-                    'removal_enabled': REMOVE_PERSON_NAMES,
-                    'cache_version': self.version
-                }, f, ensure_ascii=False, indent=2)
+            _atomic_write_json(self.stats_file, {
+                'names_removed_count': self.names_removed_count,
+                'name_removal_stats': self.name_removal_stats,
+                'removal_enabled': REMOVE_PERSON_NAMES,
+                'cache_version': self.version
+            })
+            
+            if quiet:
+                print(f"  💾 缓存已增量保存: {len(self.text_cache)} 个文件")
+            else:
+                print(f"  缓存已保存: {len(self.text_cache)} 个文件")
+            return True
                 
         except Exception as e:
             print(f"  警告: 保存缓存失败 ({e})")
+            return False
+    
+    def _is_entry_valid(self, filepath, meta):
+        """判断缓存条目是否仍然可用（文件未变 + 人名去除配置未变）"""
+        if meta.get('hash') != self._get_file_hash(filepath):
+            return False
+        # 人名去除开关变化后，旧缓存文本的语义不再一致，必须重新解析
+        return meta.get('names_removed', REMOVE_PERSON_NAMES) == REMOVE_PERSON_NAMES
     
     def get(self, filepath):
-        """获取缓存的文件内容"""
+        """获取缓存的文件内容（未命中时返回 None，并把 _last_was_cache_hit 置为 False）"""
         if not ENABLE_CACHE:
             self._last_was_cache_hit = False
             return None
         
         filepath = str(filepath)
-        current_hash = self._get_file_hash(filepath)
         
         if filepath in self.text_cache:
-            cached_hash = self.metadata.get(filepath, {}).get('hash')
-            if cached_hash == current_hash:
+            if self._is_entry_valid(filepath, self.metadata.get(filepath, {})):
                 self._last_was_cache_hit = True
                 return self.text_cache[filepath]
         
@@ -600,13 +656,15 @@ class FileCache:
         return None
     
     def set(self, filepath, text_content):
-        """设置缓存（在保存前应用人名去除）"""
-        if not ENABLE_CACHE:
-            return
+        """设置缓存（在保存前应用人名去除）
         
+        返回值是最终用于训练的文本：调用方必须使用返回值，而不是传入的原文本。
+        这样"首次解析"和"后续命中缓存"拿到的训练文本完全一致，
+        不会因为缓存是否命中而改变训练数据。
+        """
         filepath = str(filepath)
         
-        # 在缓存阶段应用人名去除
+        # 在缓存阶段应用人名去除（关闭缓存时也执行，保证两条路径文本一致）
         if REMOVE_PERSON_NAMES and text_content:
             original_len = len(text_content)
             cleaned_content = remove_person_names_from_text(text_content)
@@ -626,6 +684,9 @@ class FileCache:
             
             text_content = cleaned_content
         
+        if not ENABLE_CACHE:
+            return text_content
+        
         self.text_cache[filepath] = text_content
         self.metadata[filepath] = {
             'hash': self._get_file_hash(filepath),
@@ -634,6 +695,14 @@ class FileCache:
             'names_removed': REMOVE_PERSON_NAMES,
             'file_type': Path(filepath).suffix.lower()
         }
+        self._pending_changes += 1
+        
+        return text_content
+    
+    @property
+    def pending_changes(self):
+        """尚未写盘的新增缓存条数"""
+        return self._pending_changes
     
     def clear(self):
         """清空缓存"""
@@ -641,15 +710,27 @@ class FileCache:
         self.metadata = {}
         self.names_removed_count = 0
         self.name_removal_stats = {}
+        self._pending_changes = 0
         if self.text_cache_file.exists():
             self.text_cache_file.unlink()
         if self.metadata_file.exists():
             self.metadata_file.unlink()
+        if self.stats_file.exists():
+            self.stats_file.unlink()
         print("  缓存已清空")
     
-    def save(self):
-        """保存缓存"""
-        self._save_cache()
+    def save(self, quiet=False):
+        """保存缓存（只有新增内容时才写盘，避免重复全量重写）"""
+        if not ENABLE_CACHE:
+            return
+        
+        if self._pending_changes <= 0:
+            if not quiet:
+                print(f"  缓存无新增内容，跳过保存（共 {len(self.text_cache)} 个文件）")
+            return
+        
+        if self._save_cache(quiet=quiet):
+            self._pending_changes = 0
     
     def get_stats(self):
         """获取缓存统计信息"""
@@ -667,11 +748,8 @@ class FileCache:
             return False
         
         filepath = str(filepath)
-        current_hash = self._get_file_hash(filepath)
-        
         if filepath in self.text_cache:
-            cached_hash = self.metadata.get(filepath, {}).get('hash')
-            return cached_hash == current_hash
+            return self._is_entry_valid(filepath, self.metadata.get(filepath, {}))
         return False
     
     def print_name_removal_summary(self):
@@ -789,21 +867,30 @@ def cut_words(text):
 
 
 def process_file(filepath, cat, label_idx, stats, skip_parsing=False):
-    """处理单个文件（支持PPTX、DOCX）"""
+    """处理单个文件（支持PPTX、DOCX）
+    
+    缓存流程（关键修复）：
+    1. 先查缓存，命中则直接使用缓存文本；
+    2. 未命中且允许解析时，解析后立即写入缓存（cache.set）；
+    3. 无论命中还是新解析，都使用 cache.set/get 返回的文本，
+       这样"首次运行"和"后续运行"的训练数据完全一致。
+    """
     filename_raw, original_filename = extract_filename_features(str(filepath))
     filename_processed = process_filename_text(filename_raw)
     
-    if skip_parsing:
-        cache = get_cache()
-        cached_text = cache.get(str(filepath))
-        if cached_text is None:
-            stats['cache_missing_skip'] += 1
-            return None, None, None, False
-        raw_text = cached_text
-    else:
-        raw_text = extract_text_from_file(str(filepath))
+    cache = get_cache()
+    raw_text = cache.get(str(filepath))
     
-    # 注意：raw_text 已经从缓存中获取，且已经在缓存阶段去除了人名
+    if raw_text is not None:
+        # 命中缓存（缓存文本已在写入阶段去除人名）
+        pass
+    elif skip_parsing:
+        stats['cache_missing_skip'] += 1
+        return None, None, None, False
+    else:
+        # 未命中：解析后立即写入缓存，并使用 set() 的返回值参与训练，
+        # 保证本次训练用到的文本与之后从缓存读到的文本完全相同。
+        raw_text = cache.set(str(filepath), extract_text_from_file(str(filepath)))
     
     if raw_text:
         cleaned = clean_text(raw_text)
@@ -941,6 +1028,12 @@ def load_data_with_cache(data_root):
                     stats['cache_hits'] += 1
                 else:
                     stats['cache_misses'] += 1
+            
+            # 增量保存：每解析 CACHE_AUTOSAVE_INTERVAL 个新文件就落盘一次，
+            # 避免解析到一半被中断时丢失全部已解析内容
+            if CACHE_AUTOSAVE_INTERVAL > 0 and not skip_parsing:
+                if cache.pending_changes >= CACHE_AUTOSAVE_INTERVAL:
+                    cache.save(quiet=True)
             
             filename_variants = [filename_processed]
             if ENABLE_FILENAME_AUGMENTATION and filename_processed:

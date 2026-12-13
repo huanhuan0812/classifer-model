@@ -2,13 +2,13 @@
 # -*- coding: utf-8 -*-
 """
 PPTX/PPT/DOCX学科分类器训练脚本 (TextCNN) - 优化版
-支持8类别：语文、数学、英语、物理、化学、生物、班会
-支持文件格式：.pptx, .ppt, .docx
+支持7类别：语文、数学、英语、物理、化学、生物、班会
+支持文件格式：.pptx, .docx
 核心特性：
-1. 文本权重70%，文件名权重30%（增强文本重要性）
+1. 文本权重85%，文件名权重15%（增强文本重要性）
 2. 文件名数据增强（模拟不同命名习惯）
 3. 多尺度卷积提取文本特征（增加kernel_size=2）
-4. 🔥 文件解析缓存（解析后立即落盘，避免重复解析，大幅加速）
+4. 🔥 文件解析缓存（批量落盘）
 5. 类别权重处理（解决小样本类别不平衡）
 6. 🎯 支持指定科目只使用缓存（跳过解析，仅从缓存读取）
 7. 👤 人名去除（在缓存阶段使用jieba识别并过滤人名）
@@ -1197,7 +1197,7 @@ def build_optimized_multimodal_model(vocab_size, max_seq_len, max_filename_len,
     
     # 融合层 - 降低Dropout率
     # 用标准 Rescaling 层显式应用分支权重（等价于乘以常数）：
-    # 可序列化、无需 custom_objects 即可加载，tf2onnx(opset 13) 会导出为 Mul 算子。
+    # 可序列化、无需 custom_objects 即可加载，tf2onnx(opset 14) 会导出为 Mul 算子。
     text_scaled = Rescaling(scale=text_weight, name='text_branch_scale')(text_dropout)
     filename_scaled = Rescaling(scale=filename_weight, name='filename_branch_scale')(filename_dropout)
     combined = Concatenate(name='combined')([text_scaled, filename_scaled])

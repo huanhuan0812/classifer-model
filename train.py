@@ -40,7 +40,7 @@ os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 from tensorflow.keras.preprocessing.text import Tokenizer
 from tensorflow.keras.preprocessing.sequence import pad_sequences
 from tensorflow.keras.models import Model
-from tensorflow.keras.layers import Embedding, Conv1D, GlobalMaxPooling1D, Dense, Dropout, Input, Concatenate
+from tensorflow.keras.layers import Embedding, Conv1D, GlobalMaxPooling1D, Dense, Dropout, Input, Concatenate, Rescaling
 from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint, ReduceLROnPlateau
 from tensorflow.keras.utils import to_categorical
 import jieba
@@ -74,16 +74,16 @@ FILENAME_EMBEDDING_DIM = 32
 MAX_FILENAME_WORDS = 5000     # 文件名词表最大大小
 
 # 平衡权重（增强文本重要性）
-TEXT_WEIGHT = 0.70            # 提高文本权重
-FILENAME_WEIGHT = 0.30        # 降低文件名权重
+TEXT_WEIGHT = 0.85            # 提高文本权重
+FILENAME_WEIGHT = 1 - TEXT_WEIGHT  # 降低文件名权重
 
 # 数据增强配置（减少噪声）
 ENABLE_FILENAME_AUGMENTATION = True
 FILENAME_AUGMENTATION_COUNT = 3  # 减少变体数量
 
 # 训练配置
-BATCH_SIZE = 10              # 更精细的梯度更新
-EPOCHS = 40                   # 更多训练轮次
+BATCH_SIZE = 8              # 更精细的梯度更新
+EPOCHS = 50                   # 更多训练轮次
 VALIDATION_SPLIT = 0.10
 TEST_SPLIT = 0.10
 
@@ -116,7 +116,7 @@ OUTPUT_DIR = os.environ.get("CLASSIFIER_OUTPUT_DIR", "models")
 
 # ========== ONNX导出配置（训练结束后自动导出，无需手动运行转换脚本） ==========
 EXPORT_ONNX = True              # 训练完成后是否自动导出ONNX模型
-ONNX_OPSET = 13                 # ONNX opset 版本
+ONNX_OPSET = 14                 # ONNX opset 版本
 ONNX_MODEL_NAME = "textcnn_classifier.onnx"   # ONNX模型文件名（run/ 下的推理脚本默认加载）
 VERIFY_ONNX = True              # 是否校验ONNX模型（结构校验 + 与Keras输出的数值一致性）
 ONNX_VERIFY_SAMPLES = 8         # 数值一致性校验使用的测试样本数量
@@ -1124,15 +1124,48 @@ def print_stats(stats):
     print("="*50)
 
 
+def normalize_branch_weights(text_weight, filename_weight):
+    """
+    校验并归一化文本/文件名分支的融合权重。
+
+    两个权重必须是有限非负数且不能同时为 0；返回值按两者之和归一化，
+    相加恒为 1，因此配置写成 7/3 或 0.7/0.3 都会得到 0.7/0.3。
+    """
+    text_weight = float(text_weight)
+    filename_weight = float(filename_weight)
+    
+    if not np.isfinite(text_weight) or not np.isfinite(filename_weight):
+        raise ValueError(f"分支权重必须是有限数值，当前: text={text_weight}, filename={filename_weight}")
+    if text_weight < 0 or filename_weight < 0:
+        raise ValueError(f"分支权重不能为负，当前: text={text_weight}, filename={filename_weight}")
+    
+    total = text_weight + filename_weight
+    if total <= 0:
+        raise ValueError("文本权重与文件名权重不能同时为 0")
+    
+    return text_weight / total, filename_weight / total
+
+
 def build_optimized_multimodal_model(vocab_size, max_seq_len, max_filename_len, 
-                                      filename_vocab_size, num_classes):
+                                      filename_vocab_size, num_classes,
+                                      text_weight=None, filename_weight=None):
     """
     构建优化版的多模态模型
     特点：
     1. 增加kernel_size=2的卷积核（捕获更短模式）
     2. 降低融合层Dropout率（保留更多信息）
     3. 增加文本分支复杂度
+    4. 融合前按 TEXT_WEIGHT / FILENAME_WEIGHT 对两个分支特征做标量缩放
+    
+    关于权重的说明：缩放系数是固定标量，且紧邻可学习的 Dense 层，
+    因此它主要影响优化动态和分支初始尺度，后续 Dense 层可以在训练中
+    部分吸收这一缩放，并不是对两个分支最终贡献比例的硬性约束。
     """
+    if text_weight is None:
+        text_weight = TEXT_WEIGHT
+    if filename_weight is None:
+        filename_weight = FILENAME_WEIGHT
+    text_weight, filename_weight = normalize_branch_weights(text_weight, filename_weight)
     
     # 文本分支 - 增强版
     text_input = Input(shape=(max_seq_len,), name='text_input')
@@ -1163,7 +1196,11 @@ def build_optimized_multimodal_model(vocab_size, max_seq_len, max_filename_len,
     filename_dropout = Dropout(0.3, name='filename_dropout')(filename_dense)
     
     # 融合层 - 降低Dropout率
-    combined = Concatenate(name='combined')([text_dropout, filename_dropout])
+    # 用标准 Rescaling 层显式应用分支权重（等价于乘以常数）：
+    # 可序列化、无需 custom_objects 即可加载，tf2onnx(opset 13) 会导出为 Mul 算子。
+    text_scaled = Rescaling(scale=text_weight, name='text_branch_scale')(text_dropout)
+    filename_scaled = Rescaling(scale=filename_weight, name='filename_branch_scale')(filename_dropout)
+    combined = Concatenate(name='combined')([text_scaled, filename_scaled])
     final_dense = Dense(64, activation='relu', name='final_dense')(combined)
     final_dropout = Dropout(0.3, name='final_dropout')(final_dense)  # 0.5 → 0.3
     output = Dense(num_classes, activation='softmax', name='output')(final_dropout)
@@ -1735,11 +1772,14 @@ def main():
     # 创建训练产物输出目录（模型、Tokenizer、ONNX等统一输出到该目录）
     ensure_output_dir()
     
+    text_weight_actual, filename_weight_actual = normalize_branch_weights(TEXT_WEIGHT, FILENAME_WEIGHT)
+    
     print("="*50)
     print("文件学科分类器训练（优化版）")
     print(f"支持类别: {', '.join(CATEGORIES)}")
     print(f"支持格式: {', '.join(SUPPORTED_EXTENSIONS)}")
-    print(f"文本权重: {TEXT_WEIGHT}, 文件名权重: {FILENAME_WEIGHT}")
+    print(f"文本权重: {text_weight_actual:.4f}, 文件名权重: {filename_weight_actual:.4f} "
+          f"(配置 {TEXT_WEIGHT}/{FILENAME_WEIGHT} 已归一化)")
     print(f"数据增强: {'启用' if ENABLE_FILENAME_AUGMENTATION else '禁用'}")
     print(f"缓存: {'启用' if ENABLE_CACHE else '禁用'} (版本: {CACHE_VERSION})")
     print(f"类别权重: {'启用' if USE_CLASS_WEIGHTS else '禁用'}")
@@ -1849,7 +1889,9 @@ def main():
         max_seq_len=MAX_SEQUENCE_LENGTH,
         max_filename_len=MAX_FILENAME_LENGTH,
         filename_vocab_size=filename_vocab_size,
-        num_classes=len(CATEGORIES)
+        num_classes=len(CATEGORIES),
+        text_weight=text_weight_actual,
+        filename_weight=filename_weight_actual
     )
     model.summary()
     
@@ -1931,8 +1973,10 @@ def main():
         'filename_vocab_size': filename_vocab_size,
         'embedding_dim': EMBEDDING_DIM,
         'filename_embedding_dim': FILENAME_EMBEDDING_DIM,
-        'text_weight': TEXT_WEIGHT,
-        'filename_weight': FILENAME_WEIGHT,
+        'text_weight': text_weight_actual,
+        'filename_weight': filename_weight_actual,
+        'text_weight_raw': TEXT_WEIGHT,
+        'filename_weight_raw': FILENAME_WEIGHT,
         'cache_version': CACHE_VERSION,
         'skip_categories': SKIP_CATEGORIES,
         'use_class_weights': USE_CLASS_WEIGHTS,

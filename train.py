@@ -379,7 +379,7 @@ def extract_embedded_docx_from_pptx(pptx_path):
         with zipfile.ZipFile(pptx_path, 'r') as zf:
             # 查找嵌入的对象
             for file_info in zf.filelist:
-                if file_info.filename.startswith('ppt/embeddings/') and file_info.filename.endswith(('.docx', '.doc')):
+                if file_info.filename.startswith('ppt/embeddings/') and file_info.filename.endswith(('.docx')):
                     try:
                         docx_data = zf.read(file_info.filename)
                         
@@ -424,12 +424,12 @@ def extract_embedded_docx_from_pptx(pptx_path):
 def extract_text_from_file(filepath, extract_embedded=True):
     """
     根据文件类型提取文本内容
-    支持: .pptx, .ppt, .docx
+    支持: .pptx, .docx
     """
     filepath = Path(filepath)
     suffix = filepath.suffix.lower()
     
-    if suffix in ['.pptx', '.ppt']:
+    if suffix in ['.pptx']:
         return extract_text_from_pptx(filepath, extract_embedded)
     elif suffix == '.docx':
         if DOCX_SUPPORT:

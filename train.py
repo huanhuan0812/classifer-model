@@ -60,7 +60,7 @@ except ImportError:
     print("警告: python-docx未安装，docx文件支持将受限。请运行: pip install python-docx")
 
 # ========== 优化后的配置参数 ==========
-DATA_ROOT = "../cache/data"
+DATA_ROOT = "./data/data"
 CACHE_DIR = "./data/cache"
 CATEGORIES = ["语文", "数学", "英语", "物理", "化学", "生物", "班会"]
 
@@ -112,6 +112,9 @@ KEEP_SINGLE_CHAR_NAMES = False # 是否保留单字人名（通常单字可能�
 
 # 支持的文档格式
 SUPPORTED_EXTENSIONS = ['.pptx', '.docx', '.DOCX', '.PPTX']
+
+# extractor.py 提取后的 JSON 文件（如 xxx.pptx.json / xxx.docx.json），读取时不走解析缓存
+EXTRACTED_JSON_EXTENSIONS = ['.pptx.json', '.docx.json', '.PPTX.json', '.DOCX.json']
 
 # ========== 训练产物输出配置 ==========
 # 所有训练产物（Keras模型、ONNX模型、Tokenizer、配置、词表等）统一输出到该目录，
@@ -556,6 +559,39 @@ def extract_text_from_file(filepath, extract_embedded=True):
         return ""
 
 
+# ---------- 提取 JSON 读取 ----------
+def is_extracted_json_file(filepath):
+    """判断是否为 extractor.py 产出的提取 JSON（xxx.pptx.json / xxx.docx.json）"""
+    name = Path(filepath).name.lower()
+    return name.endswith('.pptx.json') or name.endswith('.docx.json')
+
+
+def get_file_type_key(filepath):
+    """统计用的文件类型标识（提取 JSON 保留 .pptx.json / .docx.json 特征）"""
+    name = Path(filepath).name.lower()
+    if name.endswith('.pptx.json'):
+        return '.pptx.json'
+    if name.endswith('.docx.json'):
+        return '.docx.json'
+    return Path(filepath).suffix.lower()
+
+
+def load_text_from_extracted_json(json_path):
+    """读取 extractor.py 生成的 JSON 的 text 字段；失败返回 None"""
+    try:
+        with open(json_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("JSON 根节点不是对象")
+        text = data.get('text')
+        if text is None:
+            raise ValueError("缺少 text 字段")
+        return text if isinstance(text, str) else str(text)
+    except Exception as e:
+        print(f"    读取提取JSON失败 {Path(json_path).name}: {str(e)[:100]}")
+        return None
+
+
 def extract_text_from_pptx(pptx_path, extract_embedded=True):
     """从PPTX文件中提取所有文本内容（包括嵌入的DOCX）"""
     text_parts = []
@@ -983,30 +1019,41 @@ def cut_words(text):
 
 
 def process_file(filepath, cat, label_idx, stats, skip_parsing=False):
-    """处理单个文件（支持PPTX、DOCX）
+    """处理单个文件（支持PPTX、DOCX及提取后的JSON）
     
     缓存流程（关键修复）：
     1. 先查缓存，命中则直接使用缓存文本；
     2. 未命中且允许解析时，解析后立即写入缓存（cache.set）；
     3. 无论命中还是新解析，都使用 cache.set/get 返回的文本，
        这样"首次运行"和"后续运行"的训练数据完全一致。
+    提取 JSON 文件直接读取 text，不经过 PPTX/DOCX 的解析缓存。
     """
     filename_raw, original_filename = extract_filename_features(str(filepath))
     filename_processed = process_filename_text(filename_raw)
     
-    cache = get_cache()
-    raw_text = cache.get(str(filepath))
-    
-    if raw_text is not None:
-        # 命中缓存（缓存文本已在写入阶段去除人名）
-        pass
-    elif skip_parsing:
-        stats['cache_missing_skip'] += 1
-        return None, None, None, False
+    if is_extracted_json_file(filepath):
+        raw_text = load_text_from_extracted_json(str(filepath))
+        if raw_text is None:
+            stats['extract_failed'] += 1
+            return None, None, None, False
+        stats['json_files'] += 1
+        # 与缓存路径保持一致：缓存阶段会去除人名，这里同样处理
+        if REMOVE_PERSON_NAMES and raw_text:
+            raw_text = remove_person_names_from_text(raw_text)
     else:
-        # 未命中：解析后立即写入缓存，并使用 set() 的返回值参与训练，
-        # 保证本次训练用到的文本与之后从缓存读到的文本完全相同。
-        raw_text = cache.set(str(filepath), extract_text_from_file(str(filepath)))
+        cache = get_cache()
+        raw_text = cache.get(str(filepath))
+        
+        if raw_text is not None:
+            # 命中缓存（缓存文本已在写入阶段去除人名）
+            pass
+        elif skip_parsing:
+            stats['cache_missing_skip'] += 1
+            return None, None, None, False
+        else:
+            # 未命中：解析后立即写入缓存，并使用 set() 的返回值参与训练，
+            # 保证本次训练用到的文本与之后从缓存读到的文本完全相同。
+            raw_text = cache.set(str(filepath), extract_text_from_file(str(filepath)))
     
     if raw_text:
         cleaned = clean_text(raw_text)
@@ -1029,9 +1076,12 @@ def process_file(filepath, cat, label_idx, stats, skip_parsing=False):
 
 
 def extract_filename_features(filepath):
-    """从文件路径中提取文件名特征"""
+    """从文件路径中提取文件名特征（提取 JSON 先去掉 .json 与原扩展名）"""
     filepath_obj = Path(filepath) if isinstance(filepath, str) else filepath
-    filename = filepath_obj.stem
+    if is_extracted_json_file(filepath_obj):
+        filename = Path(filepath_obj.name[:-len('.json')]).stem
+    else:
+        filename = filepath_obj.stem
     
     cleaned = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9]', ' ', filename)
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
@@ -1057,6 +1107,7 @@ def load_data_with_cache(data_root):
         'cache_hits': 0,
         'cache_misses': 0,
         'cache_missing_skip': 0,
+        'json_files': 0,
         'skipped_categories': 0,
         'by_category': {},
         'by_file_type': {}
@@ -1078,7 +1129,7 @@ def load_data_with_cache(data_root):
         print(f"\n⚠️  警告: python-docx未安装，DOCX文件支持将受限")
         print(f"   请运行: pip install python-docx")
     
-    print(f"\n📄 支持的文件格式: {', '.join(SUPPORTED_EXTENSIONS)}")
+    print(f"\n📄 支持的文件格式: {', '.join(SUPPORTED_EXTENSIONS + EXTRACTED_JSON_EXTENSIONS)}")
     
     for label_idx, cat in enumerate(CATEGORIES):
         cat_path = os.path.join(data_root, cat)
@@ -1087,10 +1138,27 @@ def load_data_with_cache(data_root):
             stats['by_category'][cat] = {'total': 0, 'success': 0, 'augmented': 0, 'skipped': 0, 'cache_missing': 0}
             continue
         
-        # 查找所有支持的文件类型
+        # 查找所有支持的文件类型（提取 JSON 优先，同名 PPTX/DOCX 不重复加载）
         files = []
+        seen = set()
+
+        def add_file(path):
+            key = os.path.normcase(os.path.abspath(str(path)))
+            if key not in seen:
+                seen.add(key)
+                files.append(path)
+
+        for ext in EXTRACTED_JSON_EXTENSIONS:
+            for f in Path(cat_path).glob(f"*{ext}"):
+                add_file(f)
+
+        json_paths = {os.path.normcase(os.path.abspath(str(f))) for f in files}
         for ext in SUPPORTED_EXTENSIONS:
-            files.extend(Path(cat_path).glob(f"*{ext}"))
+            for f in Path(cat_path).glob(f"*{ext}"):
+                json_key = os.path.normcase(os.path.abspath(str(f) + ".json"))
+                if json_key in json_paths:
+                    continue
+                add_file(f)
         
         skip_parsing = cat in skip_categories_set
         if skip_parsing:
@@ -1099,7 +1167,7 @@ def load_data_with_cache(data_root):
         # 按文件类型统计
         type_count = {}
         for f in files:
-            ext = f.suffix.lower()
+            ext = get_file_type_key(f)
             type_count[ext] = type_count.get(ext, 0) + 1
         
         stats['by_category'][cat] = {
@@ -1126,7 +1194,7 @@ def load_data_with_cache(data_root):
         
         for idx, filepath in enumerate(files):
             # 更新文件类型统计
-            ext = filepath.suffix.lower()
+            ext = get_file_type_key(filepath)
             stats['by_file_type'][ext] = stats['by_file_type'].get(ext, 0) + 1
             
             text_content, filename_processed, original_filename, success = process_file(
@@ -1139,7 +1207,7 @@ def load_data_with_cache(data_root):
                     print(f"  ... 已处理 {idx + 1}/{len(files)} 个文件")
                 continue
             
-            if hasattr(cache, '_last_was_cache_hit'):
+            if not is_extracted_json_file(filepath) and hasattr(cache, '_last_was_cache_hit'):
                 if cache._last_was_cache_hit:
                     stats['cache_hits'] += 1
                 else:
@@ -1196,6 +1264,8 @@ def print_stats(stats):
     print(f"总文件数:        {stats['total_files']}")
     print(f"生成样本数:      {stats['success']}")
     print(f"增强样本数:      {stats['augmented_count']}")
+    if stats.get('json_files', 0) > 0:
+        print(f"提取JSON文件数:  {stats['json_files']}")
     if stats['success'] > 0:
         print(f"  └─ 增强比例:   {stats['augmented_count']/stats['success']*100:.1f}%")
     
@@ -2169,7 +2239,7 @@ def main():
     print("="*50)
     print("文件学科分类器训练（优化版）")
     print(f"支持类别: {', '.join(CATEGORIES)}")
-    print(f"支持格式: {', '.join(SUPPORTED_EXTENSIONS)}")
+    print(f"支持格式: {', '.join(SUPPORTED_EXTENSIONS + EXTRACTED_JSON_EXTENSIONS)}")
     print(f"文本权重: {text_weight_actual:.4f}, 文件名权重: {filename_weight_actual:.4f} "
           f"(配置 {TEXT_WEIGHT}/{FILENAME_WEIGHT} 已归一化)")
     print(f"数据增强: {'启用' if ENABLE_FILENAME_AUGMENTATION else '禁用'}")
@@ -2209,7 +2279,8 @@ def main():
     
     log_event("DATA", f"files={stats['total_files']} samples={stats['success']} "
                       f"augmented={stats['augmented_count']} cache_hits={stats.get('cache_hits', 0)} "
-                      f"cache_misses={stats.get('cache_misses', 0)} load_time={load_time:.1f}s")
+                      f"cache_misses={stats.get('cache_misses', 0)} json_files={stats.get('json_files', 0)} "
+                      f"load_time={load_time:.1f}s")
     cat_summary = ", ".join(
         f"{cat}={info['success']}" for cat, info in stats['by_category'].items() if info['total'] > 0
     )
@@ -2224,7 +2295,7 @@ def main():
     
     if len(texts) == 0:
         print("\n错误: 未找到任何有效文件！")
-        print("请确保数据目录结构为: data/类别/*.pptx 或 data/类别/*.docx")
+        print("请确保数据目录结构为: data/类别/*.pptx|*.docx 或提取后的 *.pptx.json|*.docx.json")
         log_event("ERROR", "no valid files found")
         return
     

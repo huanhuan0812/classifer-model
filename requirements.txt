@@ -1,0 +1,28 @@
+# ===== 训练必需（python train.py）=====
+numpy
+tensorflow
+scikit-learn
+python-pptx
+jieba
+python-docx
+matplotlib
+
+# ===== ONNX 导出与校验（train.py 步骤 8）=====
+tf2onnx
+onnx
+onnxruntime
+
+# ===== 推理脚本与文件分类移动常用 =====
+pyyaml
+psutil
+
+# ===== API 服务（run/server-api.py）=====
+flask
+flask-cors
+
+# ===== OCR 实验（run/predict_onnx_ocrtest.py，需系统安装 tesseract）=====
+pytesseract
+pillow
+
+# ===== Core ML 导出（仅 macOS，train.py 步骤 9；缺失会自动跳过）=====
+coremltools; sys_platform == "darwin"

@@ -1,4 +1,5 @@
 .venv/
+.venv-1/
 .DS_Store
 __pycache__/
 *.pkl
@@ -27,8 +28,6 @@ dist/
 .vscode/
 *.json
 *.png
-
-models-1/
 
 texts/
 data/

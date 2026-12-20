@@ -18,6 +18,7 @@ PPTX/PPT/DOCX学科分类器训练脚本 (TextCNN) - 优化版
 11. 📄 支持DOCX文件解析
 12. 🍎 自动导出Core ML模型（.mlpackage，Apple 端侧推理）
 13. 🪵 精简训练日志（models/train.log：记录关键节点与每轮指标）
+14. 📦 为各模型目录复制独立推理脚本 predict.py（不依赖 run/ 下其它文件）
 """
 
 import os
@@ -132,6 +133,14 @@ INFERENCE_RESOURCE_FILES = [
     "config_optimized.pkl",
 ]
 
+# ========== 独立推理脚本（复制到各格式模型目录，不依赖 run/ 下其它文件） ==========
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STANDALONE_RUNNER_SOURCES = [
+    (os.path.join(BASE_DIR, "run", "standalone", "predict_keras.py"), KERAS_MODEL_DIR, "predict.py"),
+    (os.path.join(BASE_DIR, "run", "standalone", "predict_onnx.py"), ONNX_MODEL_DIR, "predict.py"),
+    (os.path.join(BASE_DIR, "run", "standalone", "predict_coreml.py"), COREML_MODEL_DIR, "predict.py"),
+]
+
 # ========== ONNX导出配置（训练结束后自动导出，无需手动运行转换脚本） ==========
 EXPORT_ONNX = True              # 训练完成后是否自动导出ONNX模型
 ONNX_OPSET = 14                 # ONNX opset 版本
@@ -180,6 +189,20 @@ def copy_inference_resources(dest_dir, source_dir=None):
         if os.path.abspath(src) != os.path.abspath(dst):
             shutil.copy2(src, dst)
         copied.append(filename)
+    return copied
+
+
+def copy_standalone_runners():
+    """把各格式独立推理脚本复制到对应模型目录（模型目录自包含）"""
+    import shutil
+    copied = []
+    for src, dest_dir, dest_name in STANDALONE_RUNNER_SOURCES:
+        if not os.path.exists(src):
+            continue
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, dest_name)
+        shutil.copy2(src, dest)
+        copied.append(dest)
     return copied
 
 
@@ -2131,6 +2154,7 @@ def main():
     ensure_output_dir()
     init_train_log()
     run_start = time.time()
+    standalone_runners = copy_standalone_runners()
     
     text_weight_actual, filename_weight_actual = normalize_branch_weights(TEXT_WEIGHT, FILENAME_WEIGHT)
     
@@ -2139,6 +2163,8 @@ def main():
                         f"max_words={MAX_NB_WORDS} max_seq_len={MAX_SEQUENCE_LENGTH} embed_dim={EMBEDDING_DIM}")
     log_event("CONFIG", f"data_root={DATA_ROOT} output_dir={OUTPUT_DIR} "
                         f"export_onnx={EXPORT_ONNX} export_coreml={EXPORT_COREML}")
+    if standalone_runners:
+        log_event("RUNNER", f"copied={','.join(standalone_runners)}")
     
     print("="*50)
     print("文件学科分类器训练（优化版）")
@@ -2425,15 +2451,16 @@ def main():
     print("  - textcnn_optimized_classifier.keras (完整Keras模型)")
     print("  - best_model_optimized.keras (验证集最佳模型)")
     print("  - text_tokenizer.pkl / filename_tokenizer.pkl (完整版Tokenizer)")
-    print("  - 配置: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
-    print("          categories.pkl, config_optimized.pkl")
+    print("  - 配置: categories.pkl, config_optimized.pkl")
+    print("  - predict.py (独立推理脚本，直接使用同目录模型)")
     print(f"\n📁 ONNX ({os.path.relpath(ONNX_MODEL_DIR, OUTPUT_DIR)}/):")
     if onnx_model_file:
-        print(f"  - {os.path.basename(onnx_model_file)} (ONNX模型，run/ 下的推理脚本直接使用)")
+        print(f"  - {os.path.basename(onnx_model_file)} (ONNX模型)")
     else:
         print("  - textcnn_classifier.onnx (ONNX模型: 本次未导出)")
     print("  - 配置: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
     print("          categories.pkl, config_optimized.pkl")
+    print("  - predict.py (独立推理脚本，直接使用同目录模型)")
     print(f"\n📁 Core ML ({os.path.relpath(COREML_MODEL_DIR, OUTPUT_DIR)}/):")
     if coreml_model_file:
         print(f"  - {os.path.basename(coreml_model_file)} (Core ML模型，Apple 端侧使用)")
@@ -2441,6 +2468,7 @@ def main():
         print("  - textcnn_classifier.mlpackage (Core ML模型: 本次未导出)")
     print("  - 配置: text_tokenizer_none.pkl, filename_tokenizer_none.pkl,")
     print("          categories.pkl, config_optimized.pkl")
+    print("  - predict.py (独立推理脚本，直接使用同目录模型)")
     print(f"\n📁 Vocab ({os.path.relpath(VOCAB_DIR, OUTPUT_DIR)}/):")
     print("  - text_vocabulary.json / text_vocabulary_simple.json")
     print("  - filename_vocabulary.json / filename_vocabulary_simple.json")
@@ -2451,9 +2479,11 @@ def main():
     if REMOVE_PERSON_NAMES:
         print(f"  - name_removal_stats_{CACHE_VERSION}.json")
     print("="*50)
-    print("下一步（运行分类，代码位于 run/ 目录）:")
-    print(f"  python run/predict_onnx.py <文件或目录>   # ONNX预测")
-    print(f"  python run/file_mover.py --preview       # 分类预览")
+    print("下一步（独立推理脚本已复制到各模型目录）:")
+    print("  python models/keras/predict.py <文件>    # Keras预测")
+    print("  python models/onnx/predict.py <文件>     # ONNX预测")
+    print("  python models/coreml/predict.py <文件>   # Core ML预测")
+    print("  python run/file_mover.py --preview       # 分类预览")
     print("="*50)
     
     # 可选：保存训练历史

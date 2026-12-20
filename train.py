@@ -17,6 +17,7 @@ PPTX/PPT/DOCX学科分类器训练脚本 (TextCNN) - 优化版
 10. 📝 输出JSON格式词表（便于外部工具使用）
 11. 📄 支持DOCX文件解析
 12. 🍎 自动导出Core ML模型（.mlpackage，Apple 端侧推理）
+13. 🪵 精简训练日志（models/train.log：记录关键节点与每轮指标）
 """
 
 import os
@@ -25,6 +26,7 @@ import sys
 import pickle
 import json
 import random
+import time
 import zipfile
 from io import BytesIO
 import numpy as np
@@ -42,7 +44,7 @@ from tensorflow.keras.preprocessing.text import Tokenizer
 from tensorflow.keras.preprocessing.sequence import pad_sequences
 from tensorflow.keras.models import Model
 from tensorflow.keras.layers import Embedding, Conv1D, GlobalMaxPooling1D, Dense, Dropout, Input, Concatenate, Rescaling
-from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint, ReduceLROnPlateau
+from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint, ReduceLROnPlateau, Callback
 from tensorflow.keras.utils import to_categorical
 import jieba
 import jieba.posseg as pseg
@@ -179,6 +181,51 @@ def copy_inference_resources(dest_dir, source_dir=None):
             shutil.copy2(src, dst)
         copied.append(filename)
     return copied
+
+
+def init_train_log():
+    """每次训练开始时清空日志文件"""
+    try:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        with open(TRAIN_LOG_FILE, "w", encoding="utf-8"):
+            pass
+    except Exception:
+        pass
+
+
+def log_event(tag, message=""):
+    """把关键节点的精简信息追加写入 models/train.log"""
+    line = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} [{tag}] {message}".rstrip()
+    try:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        with open(TRAIN_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+class TrainingLogCallback(Callback):
+    """每个 epoch 结束时把关键指标写入 models/train.log"""
+
+    def __init__(self, total_epochs):
+        super().__init__()
+        self.total_epochs = total_epochs
+        self._epoch_start = None
+
+    def on_epoch_begin(self, epoch, logs=None):
+        self._epoch_start = time.time()
+
+    def on_epoch_end(self, epoch, logs=None):
+        logs = logs or {}
+        elapsed = time.time() - self._epoch_start if self._epoch_start else 0.0
+        fields = [f"epoch={epoch + 1}/{self.total_epochs}"]
+        for key in ("loss", "accuracy", "val_loss", "val_accuracy"):
+            if logs.get(key) is not None:
+                fields.append(f"{key}={float(logs[key]):.4f}")
+        if logs.get("learning_rate") is not None:
+            fields.append(f"lr={float(logs['learning_rate']):.6g}")
+        fields.append(f"time={elapsed:.1f}s")
+        log_event("EPOCH", " ".join(fields))
 
 
 # 停用词表
@@ -1446,6 +1493,7 @@ def export_onnx_model(model, output_path=None, max_seq_len=MAX_SEQUENCE_LENGTH,
     except ImportError as e:
         print(f"⚠️  跳过ONNX导出: 缺少依赖 ({e})")
         print("   如需自动导出请安装: pip install tf2onnx onnx onnxruntime")
+        log_event("EXPORT", "onnx=skipped (missing tf2onnx/onnx)")
         return None
     
     # 指定双输入签名（文本序列 + 文件名序列）
@@ -1466,9 +1514,11 @@ def export_onnx_model(model, output_path=None, max_seq_len=MAX_SEQUENCE_LENGTH,
     except Exception as e:
         print(f"❌ ONNX导出失败: {e}")
         print("   可稍后运行 run/convert_to_onnx.py 手动导出")
+        log_event("EXPORT", f"onnx=failed: {e}")
         return None
     
     print(f"✅ ONNX模型已保存: {output_path}")
+    log_event("EXPORT", f"onnx={output_path}")
     
     if not verify or verify_samples is None:
         return output_path
@@ -1666,6 +1716,7 @@ def export_coreml_model(model, output_path=None, max_seq_len=MAX_SEQUENCE_LENGTH
     except ImportError as e:
         print(f"⚠️  跳过Core ML导出: 缺少依赖 ({e})")
         print("   如需自动导出请安装: pip install coremltools")
+        log_event("EXPORT", "coreml=skipped (missing coremltools)")
         return None
 
     batch_size = COREML_BATCH_SIZE
@@ -1687,6 +1738,7 @@ def export_coreml_model(model, output_path=None, max_seq_len=MAX_SEQUENCE_LENGTH
         )
     except Exception as e:
         print(f"❌ Core ML导出失败: {e}")
+        log_event("EXPORT", f"coreml=failed: {e}")
         return None
 
     # 把转换后自动生成的输出名（如 Identity）改为语义明确的 probabilities
@@ -1725,9 +1777,11 @@ def export_coreml_model(model, output_path=None, max_seq_len=MAX_SEQUENCE_LENGTH
         mlmodel.save(output_path)
     except Exception as e:
         print(f"❌ Core ML模型保存失败: {e}")
+        log_event("EXPORT", f"coreml=failed: {e}")
         return None
 
     print(f"✅ Core ML模型已保存: {output_path}")
+    log_event("EXPORT", f"coreml={output_path}")
 
     if not verify or verify_samples is None:
         return output_path
@@ -2075,8 +2129,16 @@ def save_json_vocabularies(text_tokenizer, filename_tokenizer):
 def main():
     # 创建训练产物输出目录（模型、Tokenizer、ONNX等统一输出到该目录）
     ensure_output_dir()
+    init_train_log()
+    run_start = time.time()
     
     text_weight_actual, filename_weight_actual = normalize_branch_weights(TEXT_WEIGHT, FILENAME_WEIGHT)
+    
+    log_event("CONFIG", f"categories={','.join(CATEGORIES)} text_weight={text_weight_actual:.4f} "
+                        f"filename_weight={filename_weight_actual:.4f} batch={BATCH_SIZE} epochs={EPOCHS} "
+                        f"max_words={MAX_NB_WORDS} max_seq_len={MAX_SEQUENCE_LENGTH} embed_dim={EMBEDDING_DIM}")
+    log_event("CONFIG", f"data_root={DATA_ROOT} output_dir={OUTPUT_DIR} "
+                        f"export_onnx={EXPORT_ONNX} export_coreml={EXPORT_COREML}")
     
     print("="*50)
     print("文件学科分类器训练（优化版）")
@@ -2102,6 +2164,7 @@ def main():
     
     if not os.path.exists(DATA_ROOT):
         print(f"错误: 数据目录不存在 '{DATA_ROOT}'")
+        log_event("ERROR", f"data_root not found: {DATA_ROOT}")
         return
     
     if FORCE_REFRESH_CACHE:
@@ -2111,13 +2174,21 @@ def main():
     
     # 1. 加载数据
     print("\n步骤1: 加载文件（使用缓存加速，缓存阶段自动去除人名）...")
-    import time
     start_time = time.time()
     texts, filenames, labels, stats = load_data_with_cache(DATA_ROOT)
     load_time = time.time() - start_time
     print(f"数据加载耗时: {load_time:.2f} 秒")
     
     print_stats(stats)
+    
+    log_event("DATA", f"files={stats['total_files']} samples={stats['success']} "
+                      f"augmented={stats['augmented_count']} cache_hits={stats.get('cache_hits', 0)} "
+                      f"cache_misses={stats.get('cache_misses', 0)} load_time={load_time:.1f}s")
+    cat_summary = ", ".join(
+        f"{cat}={info['success']}" for cat, info in stats['by_category'].items() if info['total'] > 0
+    )
+    if cat_summary:
+        log_event("DATA", f"by_category: {cat_summary}")
     
     # 打印人名去除详情
     cache = get_cache()
@@ -2128,6 +2199,7 @@ def main():
     if len(texts) == 0:
         print("\n错误: 未找到任何有效文件！")
         print("请确保数据目录结构为: data/类别/*.pptx 或 data/类别/*.docx")
+        log_event("ERROR", "no valid files found")
         return
     
     # 2. 划分数据集
@@ -2144,6 +2216,7 @@ def main():
     print(f"训练集: {len(X_train_text)}")
     print(f"验证集: {len(X_val_text)}")
     print(f"测试集: {len(X_test_text)}")
+    log_event("SPLIT", f"train={len(X_train_text)} val={len(X_val_text)} test={len(X_test_text)}")
     
     # 3. 构建Tokenizer（使用截断）
     print("\n步骤3: 构建词表并转换序列...")
@@ -2187,6 +2260,8 @@ def main():
     
     print(f"文本输入形状: {X_train_text_pad.shape}")
     print(f"文件名输入形状: {X_train_filename_pad.shape}")
+    log_event("VOCAB", f"text_vocab={text_vocab_size} filename_vocab={filename_vocab_size} "
+                       f"text_input={X_train_text_pad.shape[1]} filename_input={X_train_filename_pad.shape[1]}")
     
     # 4. 构建模型
     print("\n步骤4: 构建优化版多模态模型...")
@@ -2200,6 +2275,7 @@ def main():
         filename_weight=filename_weight_actual
     )
     model.summary()
+    log_event("MODEL", f"params={model.count_params()}")
     
     # 5. 计算类别权重（可选）
     class_weights = None
@@ -2216,6 +2292,8 @@ def main():
     
     # 6. 训练
     print("\n步骤5: 开始训练...")
+    log_event("TRAIN", f"start max_epochs={EPOCHS} batch_size={BATCH_SIZE}")
+    log_callback = TrainingLogCallback(EPOCHS)
     early_stop = EarlyStopping(
         monitor='val_loss', 
         patience=6,
@@ -2241,15 +2319,22 @@ def main():
         batch_size=BATCH_SIZE,
         epochs=EPOCHS,
         validation_data=([X_val_text_pad, X_val_filename_pad], y_val_cat),
-        callbacks=[early_stop, checkpoint, reduce_lr],
+        callbacks=[early_stop, checkpoint, reduce_lr, log_callback],
         class_weight=class_weights,
         verbose=1
     )
+    
+    hist = history.history or {}
+    val_acc_hist = hist.get('val_accuracy') or [0.0]
+    val_loss_hist = hist.get('val_loss') or [0.0]
+    log_event("TRAIN", f"done epochs={len(hist.get('loss', []))} "
+                       f"best_val_accuracy={max(val_acc_hist):.4f} best_val_loss={min(val_loss_hist):.4f}")
     
     # 7. 评估
     print("\n步骤6: 模型评估...")
     loss, acc = model.evaluate([X_test_text_pad, X_test_filename_pad], y_test_cat, verbose=0)
     print(f"测试集准确率: {acc:.4f}")
+    log_event("EVAL", f"test_loss={loss:.4f} test_accuracy={acc:.4f}")
     
     y_pred_proba = model.predict([X_test_text_pad, X_test_filename_pad])
     y_pred = np.argmax(y_pred_proba, axis=1)
@@ -2257,6 +2342,15 @@ def main():
     print(classification_report(y_test, y_pred, target_names=CATEGORIES))
     print("混淆矩阵:")
     print(confusion_matrix(y_test, y_pred))
+    
+    eval_report = classification_report(
+        y_test, y_pred, target_names=CATEGORIES, output_dict=True, zero_division=0
+    )
+    for cat in CATEGORIES:
+        r = eval_report.get(cat, {})
+        log_event("EVAL", f"{cat} precision={r.get('precision', 0):.4f} "
+                          f"recall={r.get('recall', 0):.4f} f1={r.get('f1-score', 0):.4f} "
+                          f"support={int(r.get('support', 0))}")
     
     # 8. 保存模型和Tokenizer
     print("\n步骤7: 保存模型...")
@@ -2388,61 +2482,12 @@ def main():
         plt.close()
     except:
         pass
-
-
-class _Tee:
-    """把标准输出/错误同时写到终端和日志文件"""
-
-    def __init__(self, *streams):
-        self.streams = streams
-
-    def write(self, data):
-        for stream in self.streams:
-            try:
-                stream.write(data)
-                stream.flush()
-            except Exception:
-                pass
-        return len(data)
-
-    def flush(self):
-        for stream in self.streams:
-            try:
-                stream.flush()
-            except Exception:
-                pass
-
-    def isatty(self):
-        return any(getattr(stream, "isatty", lambda: False)() for stream in self.streams)
-
-    def fileno(self):
-        return self.streams[0].fileno()
-
-    def __getattr__(self, name):
-        return getattr(self.streams[0], name)
+    
+    log_event("DONE", f"elapsed={time.time() - run_start:.1f}s "
+                      f"output_dir={os.path.abspath(OUTPUT_DIR)}")
 
 
 if __name__ == "__main__":
     random.seed(42)
     np.random.seed(42)
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-    original_stdout, original_stderr = sys.stdout, sys.stderr
-    with open(TRAIN_LOG_FILE, "w", encoding="utf-8") as log_file:
-        sys.stdout = _Tee(original_stdout, log_file)
-        sys.stderr = _Tee(original_stderr, log_file)
-        try:
-            print(f"训练日志: {os.path.abspath(TRAIN_LOG_FILE)}")
-            print(f"开始时间: {datetime.now().isoformat()}")
-            main()
-        except Exception:
-            import traceback
-            traceback.print_exc()
-            sys.exit(1)
-        finally:
-            try:
-                sys.stdout.flush()
-                sys.stderr.flush()
-            finally:
-                sys.stdout = original_stdout
-                sys.stderr = original_stderr
+    main()
